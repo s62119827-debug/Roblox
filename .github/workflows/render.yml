@@ -1,9 +1,20 @@
 name: Render video
 # Universal: put the project's zip file(s) anywhere in this repository (any names, one or many parts),
-# then Actions > Render video > Run workflow. It unpacks every zip together, finds the project
+# then Actions > Render video > Run workflow. Choose "stills" for a quick sheet to check the look,
+# "video" for the normal render (3D drawn at 60% size on a machine with no graphics card: faster),
+# or "video-full" for full-size 3D (sharper, 2 to 3 times slower, may not fit in GitHub's 6 hour limit). It unpacks every zip together, finds the project
 # (the folder with render.mjs) and renders it. For the next video, just replace the zips.
 on:
   workflow_dispatch:
+    inputs:
+      mode:
+        description: 'What to make'
+        type: choice
+        options:
+          - stills
+          - video
+          - video-full
+        default: stills
   push:
     paths:
       - '**.zip'
@@ -26,6 +37,10 @@ jobs:
           ROOT=$(dirname "$(find _unpacked -name render.mjs -not -path '*/node_modules/*' | head -1)")
           if [ ! -f "$ROOT/render.mjs" ]; then echo "render.mjs not found: the zips do not contain a full project (are all parts uploaded?)"; exit 1; fi
           for f in story.json voice/voice.mp3; do [ -f "$ROOT/$f" ] || { echo "Missing $f in the project: a zip part is probably missing."; exit 1; }; done
+          if [ -f "$ROOT/needs-engine.txt" ] && [ -f "$ROOT/VERSION" ]; then
+            NEED=$(tr -d '[:space:]' < "$ROOT/needs-engine.txt"); HAVE=$(tr -d '[:space:]' < "$ROOT/VERSION")
+            if [ "$NEED" != "$HAVE" ]; then echo "This video needs engine version $NEED but the engine zips in the repo are version $HAVE. Upload the newer engine-part1.zip and engine-part2.zip (ask for them with the engine option)."; exit 1; fi
+          fi
           echo "PROJECT_DIR=$ROOT" >> "$GITHUB_ENV"
           echo "project folder: $ROOT ($(find "$ROOT" -type f | wc -l) files)"
       - uses: actions/setup-node@v4
@@ -33,23 +48,46 @@ jobs:
           node-version: 22
       - name: Allow the browser sandbox
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      - name: Keep downloaded packages and the browser between runs
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ env.PROJECT_DIR }}/node_modules
+            ~/.cache/puppeteer
+          key: render-deps-${{ runner.os }}-${{ hashFiles('**/package-lock.json') }}
+          restore-keys: render-deps-${{ runner.os }}-
       - name: Install ffmpeg
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+        run: command -v ffmpeg >/dev/null || (sudo apt-get update && sudo apt-get install -y ffmpeg)
       - name: Install packages and the rendering browser
         working-directory: ${{ env.PROJECT_DIR }}
         run: node setup.mjs
+      - name: Make the stills sheet
+        if: inputs.mode == 'stills' || github.event_name == 'push'
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          node render.mjs stills 2>&1 | tee stills.log
+          test -f stills/sheet.jpg
       - name: Render the video
+        if: inputs.mode == 'video' || inputs.mode == 'video-full'
         working-directory: ${{ env.PROJECT_DIR }}
         env:
           ELEVENLABS_API_KEY: ${{ secrets.ELEVENLABS_API_KEY }}
           FISH_AUDIO_API_KEY: ${{ secrets.FISH_AUDIO_API_KEY }}
         run: |
           mkdir -p out
-          node render.mjs video 2>&1 | tee out/render.log
-          ls -la out
+          if [ "${{ inputs.mode }}" = "video-full" ]; then FULL="--full"; else FULL=""; fi
+          node render.mjs video $FULL 2>&1 | tee out/render.log
           test -n "$(find out -name '*.mp4' | head -1)"
+      - name: Upload the stills sheet
+        if: always() && (inputs.mode == 'stills' || github.event_name == 'push')
+        uses: actions/upload-artifact@v4
+        with:
+          name: stills
+          path: |
+            ${{ env.PROJECT_DIR }}/stills/sheet.jpg
+            ${{ env.PROJECT_DIR }}/stills.log
       - name: Upload the video
-        if: always()
+        if: always() && (inputs.mode == 'video' || inputs.mode == 'video-full')
         uses: actions/upload-artifact@v4
         with:
           name: video
