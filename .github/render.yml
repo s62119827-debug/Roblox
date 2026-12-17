@@ -1,0 +1,58 @@
+name: Render video
+# Universal: put the project's zip file(s) anywhere in this repository (any names, one or many parts),
+# then Actions > Render video > Run workflow. It unpacks every zip together, finds the project
+# (the folder with render.mjs) and renders it. For the next video, just replace the zips.
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '**.zip'
+concurrency:
+  group: render
+  cancel-in-progress: true
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unpack every zip into one folder and find the project
+        run: |
+          set -e
+          mapfile -t ZIPS < <(find . -path ./.git -prune -o -name '*.zip' -print | sort)
+          if [ "${#ZIPS[@]}" -eq 0 ]; then echo "No .zip files found in the repository. Upload the project zip(s) first."; exit 1; fi
+          rm -rf _unpacked && mkdir _unpacked
+          for z in "${ZIPS[@]}"; do echo "unpacking $z"; unzip -q -o "$z" -d _unpacked; done
+          ROOT=$(dirname "$(find _unpacked -name render.mjs -not -path '*/node_modules/*' | head -1)")
+          if [ ! -f "$ROOT/render.mjs" ]; then echo "render.mjs not found: the zips do not contain a full project (are all parts uploaded?)"; exit 1; fi
+          for f in story.json voice/voice.mp3; do [ -f "$ROOT/$f" ] || { echo "Missing $f in the project: a zip part is probably missing."; exit 1; }; done
+          echo "PROJECT_DIR=$ROOT" >> "$GITHUB_ENV"
+          echo "project folder: $ROOT ($(find "$ROOT" -type f | wc -l) files)"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Allow the browser sandbox
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      - name: Install ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - name: Install packages and the rendering browser
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: node setup.mjs
+      - name: Render the video
+        working-directory: ${{ env.PROJECT_DIR }}
+        env:
+          ELEVENLABS_API_KEY: ${{ secrets.ELEVENLABS_API_KEY }}
+          FISH_AUDIO_API_KEY: ${{ secrets.FISH_AUDIO_API_KEY }}
+        run: |
+          mkdir -p out
+          node render.mjs video 2>&1 | tee out/render.log
+          ls -la out
+          test -n "$(find out -name '*.mp4' | head -1)"
+      - name: Upload the video
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: video
+          path: |
+            ${{ env.PROJECT_DIR }}/out/*.mp4
+            ${{ env.PROJECT_DIR }}/out/render.log
